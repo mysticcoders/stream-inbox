@@ -3,6 +3,7 @@ const SIGNATURE_WINDOW_SECONDS = 300;
 const INBOX_PREFIX = "inbox/";
 const DONE_PREFIX = "done/";
 const TOKEN_HEADER = "x-inbox-token";
+const STORED_HEADERS = ["content-type", "user-agent", "x-stream-signature"];
 
 export default {
   /**
@@ -27,7 +28,7 @@ export default {
 
 /**
  * Accepts one delivery from Stream: checks the extra-header token and the
- * signature, then stores the body and headers verbatim, keyed by the
+ * signature, then stores the body verbatim with a few headers, keyed by the
  * interaction id so a repeated delivery is stored once.
  */
 async function handleHook(request, env) {
@@ -58,8 +59,9 @@ async function handleHook(request, env) {
   }
 
   const headers = {};
-  for (const [name, value] of request.headers) {
-    if (name !== TOKEN_HEADER) headers[name] = value;
+  for (const name of STORED_HEADERS) {
+    const value = request.headers.get(name);
+    if (value !== null) headers[name] = value;
   }
   const record = { id, received_at: new Date().toISOString(), headers, body };
   await env.INBOX.put(key, JSON.stringify(record), {

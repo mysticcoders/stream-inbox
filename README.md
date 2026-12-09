@@ -17,7 +17,7 @@ Sandbar.
 Stream app ──POST──> Worker ──> R2 bucket <──pull/ack── stream-drain ──> vault/stream/notes/*.md
 ```
 
-- **`worker/`** verifies each delivery and stores its body and headers
+- **`worker/`** verifies each delivery and stores its body
   verbatim in R2, keyed by the delivery's `interaction_id`, so a repeated
   delivery is stored once.
 - **`drain/`** is a Python command, `stream-drain`, that pulls pending
@@ -57,7 +57,7 @@ The parts this project relies on:
   if a note you spoke never shows up.
 - The webhook needs an active Upstream subscription.
 
-Sandbar says new fields may be added, so the Worker stores every delivery
+Sandbar says new fields may be added, so the Worker stores every body
 exactly as it arrived and the drain keeps that raw record in `payloads/`. A
 `reply` is added to the note as a quoted "Stream replied" section. If a body
 has no `text`, the note holds the whole body in a code block, so nothing is
@@ -135,7 +135,8 @@ systemctl --user enable --now stream-drain.timer
 | `POST /ack` with `{"keys": [...]}` | `Authorization: Bearer <READ_TOKEN>` | `{"ok": true, "moved": 1}` |
 
 A record is `{"id", "received_at", "headers", "body"}`, where `body` is the
-delivery's raw text.
+delivery's raw text and `headers` holds only the content type, user agent and
+signature. The sender's IP address is not stored.
 
 ## Tests
 

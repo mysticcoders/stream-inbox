@@ -77,7 +77,7 @@ test("a signed note is stored once, pulled, and acknowledged", async () => {
   const pulled = await (await worker.fetch(new Request(`${BASE}/pull`, { headers: auth }), env)).json();
   assert.equal(pulled.records.length, 1);
   assert.equal(pulled.records[0].record.body, body);
-  assert.equal(pulled.records[0].record.headers["x-inbox-token"], undefined);
+  assert.deepEqual(Object.keys(pulled.records[0].record.headers).sort(), ["content-type", "x-stream-signature"]);
 
   const ack = new Request(`${BASE}/ack`, {
     method: "POST",
