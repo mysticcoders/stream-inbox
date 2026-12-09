@@ -41,19 +41,27 @@ Remind me to call the dentist.
 
 ## What is and is not known about the webhook
 
-Sandbar's payload format is not fully documented in public. This project
-relies on three things:
+Sandbar documents the webhook in
+[Set up Stream Webhook](https://support.sandbar.com/hc/en-us/articles/55372315664404-Set-up-Stream-Webhook).
+The parts this project relies on:
 
+- The body is JSON: `text` (what you said), `interaction_id` (unique per
+  interaction) and an optional `reply` (what Stream answered).
+- Every interaction is sent, not only notes: list items, reminders and
+  questions to Stream arrive too.
 - The `X-Stream-Signature` header is `t=<unix seconds>,v1=<hex>`, where the
-  digest is HMAC-SHA256 of `{t}.{body}` keyed by the whole `swh_...` secret
-  the app shows. Deliveries more than 300 seconds old are refused.
-- The body is JSON with an `interaction_id`.
-- The body has a top-level `text` holding what was said.
+  digest is HMAC-SHA256 of `<t>.<raw body>` keyed by the whole `swh_...`
+  secret the app shows. Deliveries more than 5 minutes old are refused.
+- The phone sends each interaction once, waits 5 seconds, and never retries.
+  A delivery the Worker refuses or misses is gone, so check the Worker's logs
+  if a note you spoke never shows up.
+- The webhook needs an active Upstream subscription.
 
-Because the rest of the shape is unknown, the Worker stores every delivery
-exactly as it arrived, and the drain keeps that raw record in `payloads/`. If
-a body has no `text`, the note holds the whole body in a code block, so
-nothing is lost.
+Sandbar says new fields may be added, so the Worker stores every delivery
+exactly as it arrived and the drain keeps that raw record in `payloads/`. A
+`reply` is added to the note as a quoted "Stream replied" section. If a body
+has no `text`, the note holds the whole body in a code block, so nothing is
+lost.
 
 ## Security
 

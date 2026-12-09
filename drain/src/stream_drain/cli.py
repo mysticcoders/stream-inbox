@@ -42,7 +42,8 @@ def note_name(record: dict, zone: ZoneInfo) -> str:
 def render(record: dict, zone: ZoneInfo) -> str:
     """Render one delivery as a vault note in the Memoret capture format.
 
-    The note body is the payload's `text` when it has one. A payload that is
+    The note body is the payload's `text` when it has one, followed by
+    Stream's own `reply` as a quoted section when it sent one. A payload that is
     not JSON, or has no text, is kept whole in a code block so nothing is lost
     while the payload's shape is still being learned.
     """
@@ -62,7 +63,12 @@ def render(record: dict, zone: ZoneInfo) -> str:
         "tags: [stream, capture]",
         "---",
     ]
-    return "\n".join(front) + "\n" + text.strip() + "\n"
+    reply = payload.get("reply") if isinstance(payload, dict) else None
+    note = "\n".join(front) + "\n" + text.strip() + "\n"
+    if isinstance(reply, str) and reply.strip():
+        quoted = "\n".join(f"> {line}" for line in reply.strip().splitlines())
+        note += f"\n## Stream replied\n\n{quoted}\n"
+    return note
 
 
 @click.command()
