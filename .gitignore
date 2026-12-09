@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+node_modules/
+.wrangler/
+.dev.vars
+wrangler.local.jsonc
+*.env

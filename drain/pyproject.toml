@@ -1,0 +1,16 @@
+[project]
+name = "stream-drain"
+version = "0.1.0"
+description = "Pull Sandbar Stream ring notes from the stream-inbox Worker into an Obsidian vault"
+requires-python = ">=3.11"
+dependencies = ["click>=8.1"]
+
+[project.scripts]
+stream-drain = "stream_drain.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/stream_drain"]

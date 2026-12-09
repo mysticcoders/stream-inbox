@@ -1,0 +1,9 @@
+[Unit]
+Description=Pull new Sandbar Stream ring notes into an Obsidian vault
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/stream-inbox/drain.env
+ExecStart=%h/.local/bin/stream-drain
+TimeoutStartSec=5min
