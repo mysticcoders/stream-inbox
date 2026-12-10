@@ -166,6 +166,19 @@ def note_text(artifact: dict) -> str:
     return "\n".join(b.get("text", "") for b in artifact.get("content", []) if isinstance(b, dict)).strip()
 
 
+def in_vault(text: str, bodies: set[str]) -> bool:
+    """True when a Note's text is already in one of the vault's notes. The webhook keeps what was
+    said ("All right, so mental note...") and Sandbar keeps a tidied Note ("Mental note..."), so a
+    Note counts as present when its words appear inside a vault note, or most of them match."""
+    words = normalize(text)
+    if not words:
+        return True
+    if words in bodies or any(words in body or (len(body) > 20 and body in words) for body in bodies):
+        return True
+    mine = set(words.split())
+    return any(len(mine & set(body.split())) / len(mine) >= 0.85 for body in bodies)
+
+
 def vault_bodies(notes_dir: Path) -> set[str]:
     """The normalized body of every note already in the vault's stream notes."""
     bodies = set()
@@ -272,7 +285,7 @@ async def sweep_notes(sb: Sandbar, notes_dir: Path, zone: ZoneInfo, dry_run: boo
             waiting += 1
             continue
         text = note_text(note)
-        if normalize(text) not in have:
+        if not in_vault(text, have):
             name = f"{datetime.fromtimestamp(created, zone):%Y-%m-%d-%H%M}-sb{re.sub(r'[^A-Za-z0-9]', '', note['id'])[:8]}"
             body = (f"---\ncreated: {datetime.fromtimestamp(created, zone):%Y-%m-%dT%H:%M}\nsource: stream\n"
                     f"capture_id: {note['id']}\ntags: [stream, capture]\n---\n{text}\n")

@@ -1,0 +1,9 @@
+[Unit]
+Description=Move Sandbar Stream List items into the vault and file vaulted Notes under Drained
+After=network-online.target stream-drain.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/stream-inbox/drain.env
+ExecStart=%h/.local/bin/stream-sweep sweep
+TimeoutStartSec=5min
