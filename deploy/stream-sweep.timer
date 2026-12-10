@@ -1,9 +1,8 @@
 [Unit]
-Description=Sweep Sandbar Stream into the vault every five minutes, after the drain
+Description=Sweep Sandbar Stream into the vault every five minutes, two minutes after the drain
 
 [Timer]
-OnBootSec=4min
-OnUnitActiveSec=5min
+OnCalendar=*:4/5
 Persistent=true
 
 [Install]
