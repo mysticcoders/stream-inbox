@@ -337,6 +337,7 @@ def sweep(vault: Path, folder: str, timezone: str, dry_run: bool) -> None:
     """
     zone = ZoneInfo(timezone)
     base = vault / folder
+    skipped: list[str] = []
 
     try:
         web = WebSession(WebCreds(state_dir() / "firebase.json"))
@@ -346,6 +347,7 @@ def sweep(vault: Path, folder: str, timezone: str, dry_run: bool) -> None:
                    f"({copied} copied in because the webhook missed them, {waiting} waiting out the grace period).")
     except FirebaseError as exc:
         click.echo(f"Notes skipped: {exc.message} Re-auth with 'dictation-sweep login'.", err=True)
+        skipped.append("Notes")
 
     ledger = Ledger(state_dir() / "swept-items.json")
 
@@ -360,3 +362,9 @@ def sweep(vault: Path, folder: str, timezone: str, dry_run: bool) -> None:
     except Exception as exc:
         click.echo(f"List items skipped: Sandbar MCP sign-in failed. Re-auth with 'stream-sweep login'. "
                    f"({type(exc).__name__})", err=True)
+        skipped.append("List items")
+
+    # Notes and Lists are attempted independently, but a skipped step still fails the run so the
+    # watchdog notices and notifies.
+    if skipped:
+        raise SystemExit(f"stream-sweep: {' and '.join(skipped)} skipped; re-auth needed.")
