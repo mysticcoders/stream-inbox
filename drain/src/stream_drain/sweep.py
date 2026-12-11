@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import tempfile
@@ -30,9 +31,10 @@ from mcp.client.auth import OAuthClientProvider
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.auth import AuthorizationCodeResult, OAuthClientInformationFull, OAuthClientMetadata, OAuthToken
 
+from .sandbar_web import Creds as WebCreds, FirebaseError, Session as WebSession, state_dir
+
 SERVER = "https://api.sandbar.com/mcp"
 CALLBACK_PORT = 33418
-DRAINED = "Drained"
 NOTE_GRACE_SECONDS = 30 * 60
 
 
@@ -258,34 +260,28 @@ async def sweep_lists(sb: Sandbar, lists_dir: Path, ledger: Ledger, zone: ZoneIn
     return moved, kept
 
 
-async def drained_folder(sb: Sandbar, dry_run: bool) -> str | None:
-    """The Drained Folder's id, creating it on first use (Andrew agreed to this Folder)."""
-    folders = (await sb.call("list_folders")).get("folders", [])
-    found = next((f for f in folders if f.get("title") == DRAINED), None)
-    if found:
-        return found["id"]
-    if dry_run:
-        return None
-    made = await sb.call("create_folder", title=DRAINED, instruction="Notes already copied into the Obsidian vault by stream-sweep.")
-    return made.get("id") or made.get("folder", {}).get("id")
+def sweep_notes(web: WebSession, notes_dir: Path, zone: ZoneInfo, dry_run: bool) -> tuple[int, int, int]:
+    """Delete each vaulted Note from Sandbar through the web backend; returns (removed, copied, waiting).
 
-
-async def sweep_notes(sb: Sandbar, notes_dir: Path, zone: ZoneInfo, dry_run: bool) -> tuple[int, int, int]:
-    """File each Note that is in the vault into the Drained Folder; returns (filed, copied, waiting)."""
-    folder = await drained_folder(sb, dry_run)
+    Notes go through Sandbar's web backend, not the MCP (which cannot delete Notes), so note
+    cleanup does not depend on the MCP sign-in. The delete is the same call the web app's own
+    "Delete Note" makes. A Note the webhook missed is copied into the vault first, so nothing is
+    removed before it is safely in the vault, and a Note is left alone until the grace period
+    passes since its last change.
+    """
     have = vault_bodies(notes_dir)
-    filed = copied = waiting = 0
+    removed = copied = waiting = 0
     now = time.time()
-    for summary in await sb.artifacts("entry"):
-        if folder and summary.get("folderId") == folder:
-            continue
-        note = await sb.call("get_artifact", artifact_id=summary["id"])
-        created = note.get("createdUnixTs") or note.get("lastUpdateUnixTs") or now
-        if now - created < NOTE_GRACE_SECONDS:
+    for note in web.notes():
+        changed = note.get("lastUpdateUnixTs") or note.get("createdUnixTs") or now
+        if now - changed < NOTE_GRACE_SECONDS:
             waiting += 1
             continue
         text = note_text(note)
+        if not text.strip():
+            continue
         if not in_vault(text, have):
+            created = note.get("createdUnixTs") or changed
             name = f"{datetime.fromtimestamp(created, zone):%Y-%m-%d-%H%M}-sb{re.sub(r'[^A-Za-z0-9]', '', note['id'])[:8]}"
             body = (f"---\ncreated: {datetime.fromtimestamp(created, zone):%Y-%m-%dT%H:%M}\nsource: stream\n"
                     f"capture_id: {note['id']}\ntags: [stream, capture]\n---\n{text}\n")
@@ -296,11 +292,11 @@ async def sweep_notes(sb: Sandbar, notes_dir: Path, zone: ZoneInfo, dry_run: boo
                 have.add(normalize(text))
             copied += 1
         if dry_run:
-            click.echo(f"would file in {DRAINED}: {text[:70]!r}")
+            click.echo(f"would delete from Sandbar: {text[:70]!r}")
         else:
-            await sb.call("set_note_folder", artifact_id=note["id"], expected_last_update_ts=note["lastUpdateUnixTs"], folder_id=folder)
-        filed += 1
-    return filed, copied, waiting
+            web.delete_entry(note["id"])
+        removed += 1
+    return removed, copied, waiting
 
 
 async def run(token_file: Path, interactive: bool, body) -> None:
@@ -309,12 +305,6 @@ async def run(token_file: Path, interactive: bool, body) -> None:
     async with httpx2.AsyncClient(auth=auth, timeout=httpx2.Timeout(30.0, read=120.0)) as http:
         async with Client(streamable_http_client(SERVER, http_client=http)) as client:
             await body(Sandbar(client))
-
-
-def state_dir() -> Path:
-    """Where the sign-in and ledger live: $XDG_CONFIG_HOME/stream-inbox/sandbar."""
-    base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
-    return base / "stream-inbox" / "sandbar"
 
 
 @click.group()
@@ -340,17 +330,33 @@ def login() -> None:
 @click.option("--timezone", envvar="TZ", default="America/Los_Angeles", show_default=True)
 @click.option("--dry-run", is_flag=True, help="Show what would move without changing anything.")
 def sweep(vault: Path, folder: str, timezone: str, dry_run: bool) -> None:
-    """Move List items into the vault and delete them from Sandbar; file vaulted Notes under Drained."""
+    """Delete vaulted Notes from Sandbar (web backend) and move List items into the vault (MCP).
+
+    Notes and Lists are swept independently so a failure of one sign-in never blocks the other:
+    Notes go through the Firebase web backend, Lists through the MCP.
+    """
     zone = ZoneInfo(timezone)
     base = vault / folder
+
+    try:
+        web = WebSession(WebCreds(state_dir() / "firebase.json"))
+        removed, copied, waiting = sweep_notes(web, base / "notes", zone, dry_run)
+        verb = "Would delete" if dry_run else "Deleted"
+        click.echo(f"{verb} {removed} Note(s) from Sandbar "
+                   f"({copied} copied in because the webhook missed them, {waiting} waiting out the grace period).")
+    except FirebaseError as exc:
+        click.echo(f"Notes skipped: {exc.message} Re-auth with 'dictation-sweep login'.", err=True)
+
     ledger = Ledger(state_dir() / "swept-items.json")
 
     async def body(sb: Sandbar) -> None:
         moved, kept = await sweep_lists(sb, base / "lists", ledger, zone, dry_run)
-        filed, copied, waiting = await sweep_notes(sb, base / "notes", zone, dry_run)
         verb = "Would move" if dry_run else "Moved"
-        click.echo(f"{verb} {moved} List item(s) ({kept} kept for future reminders); "
-                   f"{'would file' if dry_run else 'filed'} {filed} Note(s) in {DRAINED} "
-                   f"({copied} copied in because the webhook missed them, {waiting} waiting out the grace period).")
+        click.echo(f"{verb} {moved} List item(s) ({kept} kept for future reminders).")
 
-    asyncio.run(run(state_dir() / "oauth.json", False, body))
+    logging.getLogger("mcp").setLevel(logging.CRITICAL)
+    try:
+        asyncio.run(run(state_dir() / "oauth.json", False, body))
+    except Exception as exc:
+        click.echo(f"List items skipped: Sandbar MCP sign-in failed. Re-auth with 'stream-sweep login'. "
+                   f"({type(exc).__name__})", err=True)

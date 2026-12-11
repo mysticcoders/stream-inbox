@@ -11,6 +11,7 @@ dependencies = [
 [project.scripts]
 stream-drain = "stream_drain.cli:main"
 stream-sweep = "stream_drain.sweep:main"
+dictation-sweep = "stream_drain.dictations:main"
 
 [build-system]
 requires = ["hatchling"]
