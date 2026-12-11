@@ -1,5 +1,5 @@
 [Unit]
-Description=Move Sandbar Stream List items into the vault and file vaulted Notes under Drained
+Description=Delete vaulted Sandbar Stream Notes (web backend) and move List items into the vault (MCP)
 After=network-online.target stream-drain.service
 
 [Service]
