@@ -3,7 +3,7 @@
 Dictations never reach the stream-inbox webhook: unlike ring Notes and Lists, they live only in
 Sandbar's web and app backend, a Firebase-authenticated service that is separate from the MCP
 server the rest of stream-inbox talks to. This command signs in with a stored Firebase refresh
-token, pages every dictation, writes each one into the vault, and then deletes it from Sandbar,
+token, pages every dictation, adds each one to its day's note in the vault, and then deletes it from Sandbar,
 so dictation history is emptied the same way the ring captures already are.
 
 This leans on Sandbar's own web API, which is unofficial and may change when the app updates.
@@ -16,6 +16,7 @@ import os
 import re
 import tempfile
 import time
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -43,27 +44,65 @@ class Ledger:
         os.replace(tmp, self.path)
 
 
-def dictation_name(dictation: dict, zone: ZoneInfo) -> str:
-    """A dictation's file stem from when it was spoken and its id, stable across runs."""
-    created = datetime.fromtimestamp(dictation.get("createdUnixTs", 0), zone)
-    suffix = re.sub(r"[^A-Za-z0-9]", "", dictation.get("id", ""))[-8:]
-    return f"{created:%Y-%m-%d-%H%M}-d{suffix}"
+@dataclass(frozen=True)
+class Entry:
+    """One dictation as it appears in its day's file."""
+
+    spoken: str
+    dictation_id: str
+    source: str
+    text: str
 
 
-def render(dictation: dict, zone: ZoneInfo) -> str:
-    """Render one dictation as a vault note in the capture format, tagged as a dictation."""
+ENTRY = re.compile(r"^## (?P<time>\d\d:\d\d) \((?P<source>[^)\n]*)\)\n%% dictation_id: (?P<id>\S+) %%\n", re.MULTILINE)
+
+
+def entry_of(dictation: dict, zone: ZoneInfo) -> Entry:
+    """A Sandbar dictation as a day-file entry, its time in the vault's zone."""
     created = datetime.fromtimestamp(dictation.get("createdUnixTs", 0), zone)
-    text = (dictation.get("text") or "").strip()
-    front = [
-        "---",
-        f"created: {created:%Y-%m-%dT%H:%M}",
-        "source: stream-dictation",
-        f"dictation_id: {dictation.get('id', '')}",
-        f"dictation_source: {dictation.get('source', '')}",
-        "tags: [stream, dictation]",
-        "---",
-    ]
-    return "\n".join(front) + "\n" + text + "\n"
+    return Entry(f"{created:%Y-%m-%dT%H:%M}", dictation["id"], dictation.get("source") or "",
+                 (dictation.get("text") or "").strip())
+
+
+def render_day(day: str, entries: list[Entry]) -> str:
+    """Render a day's dictations as one note, in the order they were spoken."""
+    front = f"---\ndate: {day}\nsource: stream-dictation\ntags: [stream, dictation]\n---\n\n# Dictations {day}\n"
+    ordered = sorted(entries, key=lambda entry: entry.spoken)
+    return front + "".join(
+        f"\n## {entry.spoken[11:]} ({entry.source})\n%% dictation_id: {entry.dictation_id} %%\n\n{entry.text}\n"
+        for entry in ordered
+    )
+
+
+def parse_day(day: str, body: str) -> list[Entry]:
+    """Read a day's note back into its dictations, refusing one that would not survive a rewrite."""
+    marks = list(ENTRY.finditer(body))
+    ends = [mark.start() for mark in marks[1:]] + [len(body)]
+    entries = [Entry(f"{day}T{mark['time']}", mark["id"], mark["source"], body[mark.end():end].strip())
+               for mark, end in zip(marks, ends)]
+    if render_day(day, entries) != body:
+        raise click.ClickException(f"{day}.md was changed by hand or is damaged; not rewriting it")
+    return entries
+
+
+def file_entries(target: Path, day: str, new: list[Entry]) -> int:
+    """Add dictations to their day's note, skipping any already in it, and return how many were added."""
+    path = target / f"{day}.md"
+    entries = parse_day(day, path.read_text()) if path.exists() else []
+    known = {entry.dictation_id for entry in entries}
+    added = [entry for entry in new if entry.dictation_id not in known]
+    if added:
+        body = render_day(day, entries + added)
+        parse_day(day, body)
+        write_dictation(path, body)
+    return len(added)
+
+
+def read_single(path: Path) -> Entry:
+    """Read a note from when each dictation had a file of its own."""
+    _, front, text = path.read_text().split("---\n", 2)
+    fields = dict(line.split(": ", 1) for line in front.splitlines() if ": " in line)
+    return Entry(fields["created"], fields["dictation_id"], fields.get("dictation_source", ""), text.strip())
 
 
 def write_dictation(path: Path, body: str) -> None:
@@ -113,7 +152,7 @@ def login(api_key: str) -> None:
 @click.option("--no-delete", is_flag=True, help="File into the vault but do not delete from Sandbar.")
 @click.option("--dry-run", is_flag=True, help="Show what would happen without changing anything.")
 def sweep(vault: Path, folder: str, timezone: str, backend: str, grace_minutes: int, limit: int, no_delete: bool, dry_run: bool) -> None:
-    """Write each dictation into the vault's dictations folder and delete it from Sandbar."""
+    """Add each dictation to its day's note in the vault and delete it from Sandbar."""
     zone = ZoneInfo(timezone)
     target = vault / folder / "dictations"
     ledger = Ledger(state_dir() / "swept-dictations.json")
@@ -130,12 +169,12 @@ def sweep(vault: Path, folder: str, timezone: str, backend: str, grace_minutes: 
             break
         processed += 1
         dictation_id = dictation["id"]
-        path = target / f"{dictation_name(dictation, zone)}.md"
+        entry = entry_of(dictation, zone)
         if dictation_id not in ledger.ids:
             if dry_run:
                 click.echo(f"would file dictation: {(dictation.get('text') or '')[:70]!r}")
             else:
-                write_dictation(path, render(dictation, zone))
+                file_entries(target, entry.spoken[:10], [entry])
                 ledger.add(dictation_id)
             copied += 1
         if not no_delete:
@@ -148,3 +187,29 @@ def sweep(vault: Path, folder: str, timezone: str, backend: str, grace_minutes: 
     verb = "Would file" if dry_run else "Filed"
     tail = "" if no_delete else f", {'would delete' if dry_run else 'deleted'} {deleted} from Sandbar"
     click.echo(f"{verb} {copied} dictation(s){tail} ({waiting} waiting out the grace period).")
+
+
+@main.command()
+@click.option("--vault", envvar="STREAM_VAULT", required=True, type=click.Path(exists=True, file_okay=False, path_type=Path))
+@click.option("--folder", envvar="STREAM_FOLDER", default="stream", show_default=True)
+@click.option("--delete", is_flag=True, help="Remove the single-dictation files once every one is in its day's note.")
+def fold(vault: Path, folder: str, delete: bool) -> None:
+    """Fold files holding one dictation each into one note per day.
+
+    Every day's note is read back from disk and compared with the files it came from before any
+    of them is removed, because Sandbar no longer has these dictations. Safe to run again.
+    """
+    target = vault / folder / "dictations"
+    singles = {path: read_single(path) for path in sorted(target.glob("????-??-??-????-d*.md"))}
+    days: dict[str, list[Entry]] = {}
+    for entry in singles.values():
+        days.setdefault(entry.spoken[:10], []).append(entry)
+    added = sum(file_entries(target, day, entries) for day, entries in days.items())
+    for day, entries in days.items():
+        missing = set(entries) - set(parse_day(day, (target / f"{day}.md").read_text()))
+        if missing:
+            raise click.ClickException(f"{day}.md lacks {len(missing)} dictation(s); nothing was removed")
+    if delete:
+        for path in singles:
+            path.unlink()
+    click.echo(f"Folded {added} dictation(s) into {len(days)} day note(s); {'removed' if delete else 'kept'} {len(singles)} single file(s).")
