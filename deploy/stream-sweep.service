@@ -5,5 +5,7 @@ After=network-online.target stream-drain.service
 [Service]
 Type=oneshot
 EnvironmentFile=%h/.config/stream-inbox/drain.env
+Environment=PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin
+Environment=TASK_TOOL=pronto-task
 ExecStart=%h/.local/bin/stream-sweep sweep
 TimeoutStartSec=5min
