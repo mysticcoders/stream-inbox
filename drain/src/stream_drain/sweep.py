@@ -32,6 +32,7 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.auth import AuthorizationCodeResult, OAuthClientInformationFull, OAuthClientMetadata, OAuthToken
 
 from .sandbar_web import Creds as WebCreds, FirebaseError, Session as WebSession, state_dir
+from .tasks import PendingItems, TaskTool, TaskToolError, file_pending, overdue, pending_from
 
 SERVER = "https://api.sandbar.com/mcp"
 CALLBACK_PORT = 33418
@@ -229,8 +230,12 @@ def append_line(path: Path, line: str, header: str) -> None:
         os.fsync(f.fileno())
 
 
-async def sweep_lists(sb: Sandbar, lists_dir: Path, ledger: Ledger, zone: ZoneInfo, dry_run: bool) -> tuple[int, int]:
-    """Copy every List item into the vault and delete it from Sandbar; returns (moved, kept)."""
+async def sweep_lists(sb: Sandbar, lists_dir: Path, ledger: Ledger, zone: ZoneInfo, dry_run: bool,
+                      pending: PendingItems | None = None) -> tuple[int, int]:
+    """Copy every List item into the vault and delete it from Sandbar; returns (moved, kept).
+
+    With `pending`, each item not yet done is also noted there, before the delete, to be filed as a task.
+    """
     moved = kept = 0
     now = time.time()
     for summary in await sb.artifacts("list"):
@@ -252,6 +257,9 @@ async def sweep_lists(sb: Sandbar, lists_dir: Path, ledger: Ledger, zone: ZoneIn
                 continue
             if item["id"] not in ledger.ids:
                 append_line(target, line, header)
+                task = pending_from(item, zone) if pending is not None else None
+                if task:
+                    pending.add(item["id"], task)
                 ledger.add(item["id"])
             fresh = await sb.call("get_artifact", artifact_id=lst["id"])
             await sb.call("update_list_item", artifact_id=lst["id"], expected_last_update_ts=fresh["lastUpdateUnixTs"],
@@ -329,11 +337,13 @@ def login() -> None:
 @click.option("--folder", envvar="STREAM_FOLDER", default="stream", show_default=True)
 @click.option("--timezone", envvar="TZ", default="America/Los_Angeles", show_default=True)
 @click.option("--dry-run", is_flag=True, help="Show what would move without changing anything.")
-def sweep(vault: Path, folder: str, timezone: str, dry_run: bool) -> None:
+@click.option("--task-tool", envvar="TASK_TOOL", default="", help="Command that files tasks, e.g. pronto-task. Without it, List items stay in the vault.")
+def sweep(vault: Path, folder: str, timezone: str, dry_run: bool, task_tool: str) -> None:
     """Delete vaulted Notes from Sandbar (web backend) and move List items into the vault (MCP).
 
     Notes and Lists are swept independently so a failure of one sign-in never blocks the other:
-    Notes go through the Firebase web backend, Lists through the MCP.
+    Notes go through the Firebase web backend, Lists through the MCP. With a task tool, a List item
+    that is not an echo of a ring Note is then filed as a task.
     """
     zone = ZoneInfo(timezone)
     base = vault / folder
@@ -350,9 +360,10 @@ def sweep(vault: Path, folder: str, timezone: str, dry_run: bool) -> None:
         skipped.append("Notes")
 
     ledger = Ledger(state_dir() / "swept-items.json")
+    pending = PendingItems(state_dir() / "pending-tasks.json") if task_tool else None
 
     async def body(sb: Sandbar) -> None:
-        moved, kept = await sweep_lists(sb, base / "lists", ledger, zone, dry_run)
+        moved, kept = await sweep_lists(sb, base / "lists", ledger, zone, dry_run, pending)
         verb = "Would move" if dry_run else "Moved"
         click.echo(f"{verb} {moved} List item(s) ({kept} kept for future reminders).")
 
@@ -364,7 +375,17 @@ def sweep(vault: Path, folder: str, timezone: str, dry_run: bool) -> None:
                    f"({type(exc).__name__})", err=True)
         skipped.append("List items")
 
+    stuck = 0
+    if pending is not None and not dry_run:
+        try:
+            file_pending(pending, TaskTool(task_tool), base / "notes", zone, time.time(), click.echo)
+        except TaskToolError as exc:
+            stuck = overdue(pending, time.time())
+            click.echo(f"Tasks not filed, will retry: {exc}", err=True)
+
     # Notes and Lists are attempted independently, but a skipped step still fails the run so the
     # watchdog notices and notifies.
     if skipped:
         raise SystemExit(f"stream-sweep: {' and '.join(skipped)} skipped; re-auth needed.")
+    if stuck:
+        raise SystemExit(f"stream-sweep: {stuck} List item(s) have waited over an hour to be filed as tasks.")
